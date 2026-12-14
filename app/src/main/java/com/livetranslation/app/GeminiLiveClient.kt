@@ -180,7 +180,7 @@ class GeminiLiveClient(
                 'त' -> "t"; 'थ' -> "th"; 'द' -> "d"; 'ध' -> "dh"; 'न' -> "n"
                 'प' -> "p"; 'फ' -> "ph"; 'ब' -> "b"; 'भ' -> "bh"; 'म' -> "m"
                 'य' -> "y"; 'र' -> "r"; 'ल' -> "l"; 'व' -> "v"; 'श' -> "sh"
-                'ष' -> "sh"; 'स' -> "s"; 'ह' -> "h"; 'ड़' -> "r"; 'ढ़' -> "rh"
+                'ष' -> "sh"; 'स' -> "s"; 'ह' -> "h"; '\u095C' -> "r"; '\u095D' -> "rh"
                 else -> null
             }
             if (cons != null) {
@@ -197,6 +197,7 @@ class GeminiLiveClient(
                     'ो' -> { sb.append("o"); i += 2; continue }
                     'ौ' -> { sb.append("au"); i += 2; continue }
                     'ृ' -> { sb.append("ri"); i += 2; continue }
+                    '़' -> { i += 2; continue }
                     else -> {
                         if (next != ' ' && next != '\u0000' && next != '।' && next != ',') sb.append("a")
                         i++; continue
@@ -206,7 +207,7 @@ class GeminiLiveClient(
             val indep = when (c) {
                 'अ' -> "a"; 'आ' -> "aa"; 'इ' -> "i"; 'ई' -> "ee"; 'उ' -> "u"; 'ऊ' -> "oo"
                 'ए' -> "e"; 'ऐ' -> "ai"; 'ओ' -> "o"; 'औ' -> "au"
-                'ं', 'ँ' -> "n"; 'ः' -> "h"; '।' -> "."
+                'ं', 'ँ' -> "n"; 'ः' -> "h"; '।' -> "."; '़' -> ""
                 else -> c.toString()
             }
             sb.append(indep)
