@@ -79,8 +79,7 @@ class GeminiLiveClient(
             override fun onClosed(ws: WebSocket, code: Int, reason: String) = onError("Closed($code): ${reason.take(24)}"); stop() }
         })
     }
-
-    private fun handleMessage(text: String) {
+        private fun handleMessage(text: String) {
         try {
             val root = JSONObject(text)
             if (root.has("setupComplete")) {
