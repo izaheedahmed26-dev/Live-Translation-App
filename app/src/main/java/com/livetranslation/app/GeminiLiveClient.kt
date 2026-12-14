@@ -1,7 +1,9 @@
 package com.livetranslation.app
 
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.util.Base64
 import okhttp3.OkHttpClient
@@ -30,6 +32,7 @@ class GeminiLiveClient(
 
     private var webSocket: WebSocket? = null
     private var audioRecord: AudioRecord? = null
+    private var audioTrack: AudioTrack? = null
 
     @Volatile private var isStreaming = false
     @Volatile private var isSetupDone = false
@@ -65,6 +68,7 @@ class GeminiLiveClient(
                             JSONObject()
                                 .put("responseModalities", JSONArray().put("AUDIO"))
                                 .put("temperature", 0.2)
+                                .put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                         )
                         .put("outputAudioTranscription", JSONObject())
                         .put(
@@ -74,7 +78,7 @@ class GeminiLiveClient(
                                 JSONArray().put(
                                     JSONObject().put(
                                         "text",
-                                        "You are a live subtitle translator. Listen to English speech and translate it immediately into natural $targetLanguage. Speak ONLY the $targetLanguage translation—no English, no explanations."
+                                        "You are a simultaneous voice translator. Translate incoming English speech immediately into natural, clear spoken $targetLanguage. Speak ONLY the $targetLanguage translation—never speak English, never explain."
                                     )
                                 )
                             )
@@ -112,6 +116,7 @@ class GeminiLiveClient(
             val root = JSONObject(text)
             if (root.has("setupComplete")) {
                 isSetupDone = true
+                initAudioTrack()
                 startAudio()
                 return
             }
@@ -123,17 +128,22 @@ class GeminiLiveClient(
 
             val serverContent = root.optJSONObject("serverContent") ?: return
 
+            // Sirf asli translated voice ka text (thinking text ignore hoga)
             val outTrans = serverContent.optJSONObject("outputTranscription")?.optString("text") ?: ""
             if (outTrans.isNotEmpty()) {
                 appendCaption(outTrans)
             }
 
+            // Translated voice (24kHz PCM audio) speaker par play karein
             val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
                 for (i in 0 until parts.length()) {
-                    val chunk = parts.optJSONObject(i)?.optString("text") ?: continue
-                    if (chunk.isNotEmpty()) {
-                        appendCaption(chunk)
+                    val inlineData = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
+                    val mime = inlineData.optString("mimeType")
+                    val b64Audio = inlineData.optString("data")
+                    if (mime.startsWith("audio/pcm") && b64Audio.isNotEmpty()) {
+                        val pcmBytes = Base64.decode(b64Audio, Base64.DEFAULT)
+                        audioTrack?.write(pcmBytes, 0, pcmBytes.size)
                     }
                 }
             }
@@ -154,6 +164,31 @@ class GeminiLiveClient(
         onCaptionUpdate(captionBuffer.toString().trim())
     }
 
+    private fun initAudioTrack() {
+        val outBuf = maxOf(
+            AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2,
+            4800
+        )
+        audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(24000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(outBuf)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        audioTrack?.play()
+    }
+
     private fun startAudio() {
         val inBuf = maxOf(
             AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2,
@@ -172,7 +207,8 @@ class GeminiLiveClient(
             onStatusChange("Live ($targetLanguage)")
 
             captureThread = Thread {
-                val buf = ByteArray(1600)
+                val buf = ByteArray(1600) // ~50ms audio per chunk
+                var chunksSent = 0
                 while (isStreaming) {
                     val n = audioRecord?.read(buf, 0, buf.size) ?: -1
                     if (n > 0 && isSetupDone) {
@@ -198,6 +234,18 @@ class GeminiLiveClient(
                             )
                         )
                         webSocket?.send(msg.toString())
+
+                        // Har ~3.5 second mein flush taaki bina 2 min ruke turant voice + text aaye
+                        chunksSent++
+                        if (chunksSent >= 70) {
+                            chunksSent = 0
+                            webSocket?.send(
+                                JSONObject().put(
+                                    "realtimeInput",
+                                    JSONObject().put("audioStreamEnd", true)
+                                ).toString()
+                            )
+                        }
                     }
                 }
             }.apply { start() }
@@ -214,10 +262,13 @@ class GeminiLiveClient(
             captureThread?.interrupt()
             audioRecord?.stop()
             audioRecord?.release()
+            audioTrack?.stop()
+            audioTrack?.release()
             webSocket?.close(1000, "Stop")
         } catch (_: Exception) {
         }
         audioRecord = null
+        audioTrack = null
         webSocket = null
     }
 }
