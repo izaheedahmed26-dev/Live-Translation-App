@@ -14,6 +14,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 class GeminiLiveClient(
     private val context: Context,
@@ -32,7 +33,8 @@ class GeminiLiveClient(
         .build()
 
     private var webSocket: WebSocket? = null
-    private var audioRecord: AudioRecord? = null
+    private var internalRecord: AudioRecord? = null
+    private var micRecord: AudioRecord? = null
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
     private var agc: AutomaticGainControl? = null
@@ -60,7 +62,8 @@ class GeminiLiveClient(
                     Locale("hi", "IN")
                 }
                 tts?.language = loc
-                tts?.setSpeechRate(1.05f)
+                tts?.setSpeechRate(1.12f)
+                tts?.setPitch(1.0f)
                 isTtsReady = true
             }
         }
@@ -84,8 +87,8 @@ class GeminiLiveClient(
                             .put("disabled", false)
                             .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
                             .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                            .put("prefixPaddingMs", 50)
-                            .put("silenceDurationMs", 240)
+                            .put("prefixPaddingMs", 40)
+                            .put("silenceDurationMs", 200)
                     )
 
                 val setup = JSONObject().put(
@@ -107,7 +110,7 @@ class GeminiLiveClient(
                                 JSONArray().put(
                                     JSONObject().put(
                                         "text",
-                                        "You are a fast simultaneous interpreter for an online course. Immediately translate incoming English speech into short, natural, spoken $targetLanguage. Output ONLY in $targetLanguage."
+                                        "You are a fast simultaneous interpreter for an online course. Immediately translate incoming English speech into short, natural, spoken $targetLanguage phrases. Output ONLY in $targetLanguage."
                                     )
                                 )
                             )
@@ -130,12 +133,13 @@ class GeminiLiveClient(
         })
     }
 
-    private fun speakText(rawText: String) {
+    private fun speakSmooth(rawText: String) {
         val clean = rawText.trim()
         if (clean.isEmpty() || !isTtsReady) return
         val params = Bundle()
         params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
-        tts?.speak(clean, TextToSpeech.QUEUE_ADD, params, "utt_${System.currentTimeMillis()}")
+        params.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+        tts?.speak(clean, TextToSpeech.QUEUE_ADD, params, "utt_${System.nanoTime()}")
         onStatusChange("Live ($targetLanguage • Speaking)")
     }
 
@@ -144,7 +148,7 @@ class GeminiLiveClient(
             val root = JSONObject(text)
             if (root.has("setupComplete")) {
                 isSetupDone = true
-                startAudioCapture()
+                startHybridAudioCapture()
                 return
             }
             root.optJSONObject("error")?.let {
@@ -156,9 +160,9 @@ class GeminiLiveClient(
             val outTrans = sc.optJSONObject("outputTranscription")?.optString("text") ?: ""
             if (outTrans.isNotEmpty()) {
                 sentenceBuffer.append(outTrans)
-                val fullSentence = sentenceBuffer.toString()
-                if (fullSentence.contains("।") || fullSentence.contains(".") || fullSentence.contains("?") || fullSentence.length >= 45) {
-                    speakText(fullSentence)
+                val current = sentenceBuffer.toString()
+                if (current.contains("।") || current.contains(".") || current.contains("?") || current.contains(",") || current.length >= 32) {
+                    speakSmooth(current)
                     sentenceBuffer.clear()
                 }
 
@@ -176,7 +180,7 @@ class GeminiLiveClient(
 
             if (sc.optBoolean("turnComplete", false)) {
                 if (sentenceBuffer.isNotEmpty()) {
-                    speakText(sentenceBuffer.toString())
+                    speakSmooth(sentenceBuffer.toString())
                     sentenceBuffer.clear()
                 }
                 captionBuffer.append(" ")
@@ -234,7 +238,19 @@ class GeminiLiveClient(
         return sb.toString()
     }
 
-    private fun startAudioCapture() {
+    private fun maxAmplitude(buf: ByteArray, len: Int): Int {
+        var peak = 0
+        var i = 0
+        while (i + 1 < len) {
+            val sample = (buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)
+            val a = abs(sample)
+            if (a > peak) peak = a
+            i += 2
+        }
+        return peak
+    }
+
+    private fun startHybridAudioCapture() {
         val inBuf = maxOf(
             AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2,
             3200
@@ -245,7 +261,7 @@ class GeminiLiveClient(
                     .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
                     .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
                     .build()
-                audioRecord = AudioRecord.Builder()
+                internalRecord = AudioRecord.Builder()
                     .setAudioFormat(
                         AudioFormat.Builder()
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -256,39 +272,73 @@ class GeminiLiveClient(
                     .setBufferSizeInBytes(inBuf)
                     .setAudioPlaybackCaptureConfig(cfg)
                     .build()
-            } else {
-                audioRecord = AudioRecord(
+                internalRecord?.startRecording()
+            }
+
+            micRecord = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                16000,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                inBuf
+            )
+            if (micRecord?.state != AudioRecord.STATE_INITIALIZED) {
+                micRecord?.release()
+                micRecord = AudioRecord(
                     MediaRecorder.AudioSource.MIC,
                     16000,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     inBuf
                 )
-                val sid = audioRecord?.audioSessionId ?: 0
-                if (sid != 0) {
-                    if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(sid)?.apply { enabled = true }
-                    if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(sid)?.apply { enabled = true }
-                    if (AutomaticGainControl.isAvailable()) agc = AutomaticGainControl.create(sid)?.apply { enabled = true }
-                }
             }
-            audioRecord?.startRecording()
+            val sid = micRecord?.audioSessionId ?: 0
+            if (sid != 0) {
+                if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(sid)?.apply { enabled = true }
+                if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(sid)?.apply { enabled = true }
+                if (AutomaticGainControl.isAvailable()) agc = AutomaticGainControl.create(sid)?.apply { enabled = true }
+            }
+            micRecord?.startRecording()
+
             isStreaming = true
             onStatusChange("Live ($targetLanguage • Listening)")
 
             captureThread = Thread {
-                val buf = ByteArray(1280)
+                val intBuf = ByteArray(1280)
+                val micBuf = ByteArray(1280)
+                var silentFrames = 0
+
                 while (isStreaming) {
-                    val n = audioRecord?.read(buf, 0, buf.size) ?: -1
-                    if (n > 0 && isSetupDone) {
+                    var activeBuf: ByteArray? = null
+                    var activeLen = 0
+
+                    if (internalRecord != null) {
+                        val nInt = internalRecord?.read(intBuf, 0, intBuf.size) ?: -1
+                        if (nInt > 0 && maxAmplitude(intBuf, nInt) > 80) {
+                            activeBuf = intBuf
+                            activeLen = nInt
+                            silentFrames = 0
+                        } else {
+                            silentFrames++
+                        }
+                    }
+
+                    val nMic = micRecord?.read(micBuf, 0, micBuf.size) ?: -1
+                    if (activeBuf == null && nMic > 0 && (internalRecord == null || silentFrames > 15)) {
+                        activeBuf = micBuf
+                        activeLen = nMic
+                    }
+
+                    if (activeBuf != null && activeLen > 0 && isSetupDone) {
                         var i = 0
-                        while (i + 1 < n) {
-                            val sample = (buf[i + 1].toInt() shl 8) or (buf[i].toInt() and 0xFF)
-                            val boosted = (sample * 1.6f).toInt().coerceIn(-32768, 32767)
-                            buf[i] = (boosted and 0xFF).toByte()
-                            buf[i + 1] = ((boosted shr 8) and 0xFF).toByte()
+                        while (i + 1 < activeLen) {
+                            val sample = (activeBuf[i + 1].toInt() shl 8) or (activeBuf[i].toInt() and 0xFF)
+                            val boosted = (sample * 1.8f).toInt().coerceIn(-32768, 32767)
+                            activeBuf[i] = (boosted and 0xFF).toByte()
+                            activeBuf[i + 1] = ((boosted shr 8) and 0xFF).toByte()
                             i += 2
                         }
-                        val b64 = Base64.encodeToString(buf, 0, n, Base64.NO_WRAP)
+                        val b64 = Base64.encodeToString(activeBuf, 0, activeLen, Base64.NO_WRAP)
                         webSocket?.send(
                             JSONObject().put(
                                 "realtimeInput",
@@ -320,15 +370,18 @@ class GeminiLiveClient(
             aec?.release()
             ns?.release()
             agc?.release()
-            audioRecord?.stop()
-            audioRecord?.release()
+            internalRecord?.stop()
+            internalRecord?.release()
+            micRecord?.stop()
+            micRecord?.release()
             webSocket?.close(1000, "Stop")
         } catch (_: Exception) {}
         tts = null
         aec = null
         ns = null
         agc = null
-        audioRecord = null
+        internalRecord = null
+        micRecord = null
         webSocket = null
     }
 }
