@@ -56,15 +56,6 @@ class GeminiLiveClient(
         webSocket = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, res: Response) {
                 onStatusChange("Setting up...")
-                val vadConfig = JSONObject().put(
-                    "automaticActivityDetection",
-                    JSONObject()
-                        .put("disabled", false)
-                        .put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                        .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH")
-                        .put("prefixPaddingMs", 80)
-                        .put("silenceDurationMs", 250)
-                )
                 val setup = JSONObject().put(
                     "setup",
                     JSONObject()
@@ -72,10 +63,10 @@ class GeminiLiveClient(
                         .put(
                             "generationConfig",
                             JSONObject()
-                                .put("responseModalities", JSONArray().put("TEXT"))
+                                .put("responseModalities", JSONArray().put("AUDIO"))
                                 .put("temperature", 0.2)
                         )
-                        .put("realtimeInputConfig", vadConfig)
+                        .put("outputAudioTranscription", JSONObject())
                         .put(
                             "systemInstruction",
                             JSONObject().put(
@@ -83,7 +74,7 @@ class GeminiLiveClient(
                                 JSONArray().put(
                                     JSONObject().put(
                                         "text",
-                                        "You are a live subtitle translator. Translate incoming English speech immediately into natural, easy-to-read $targetLanguage text captions only. Output ONLY the $targetLanguage translation—no English, no notes, no formatting."
+                                        "You are a live subtitle translator. Listen to English speech and translate it immediately into natural $targetLanguage. Speak ONLY the $targetLanguage translation—no English, no explanations."
                                     )
                                 )
                             )
@@ -100,13 +91,17 @@ class GeminiLiveClient(
                 handleMessage(bytes.utf8())
             }
 
+            override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                onError("Closing($code): ${reason.take(24)}")
+            }
+
             override fun onFailure(ws: WebSocket, t: Throwable, res: Response?) {
                 onError("Net: ${t.message?.take(25) ?: "Fail"}")
                 stop()
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                onError("Closed($code): ${reason.take(22)}")
+                onError("Closed($code): ${reason.take(24)}")
                 stop()
             }
         })
@@ -127,16 +122,18 @@ class GeminiLiveClient(
             }
 
             val serverContent = root.optJSONObject("serverContent") ?: return
+
+            val outTrans = serverContent.optJSONObject("outputTranscription")?.optString("text") ?: ""
+            if (outTrans.isNotEmpty()) {
+                appendCaption(outTrans)
+            }
+
             val parts = serverContent.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
                 for (i in 0 until parts.length()) {
                     val chunk = parts.optJSONObject(i)?.optString("text") ?: continue
                     if (chunk.isNotEmpty()) {
-                        if (captionBuffer.length > 260) {
-                            captionBuffer.delete(0, captionBuffer.length - 180)
-                        }
-                        captionBuffer.append(chunk)
-                        onCaptionUpdate(captionBuffer.toString().trim())
+                        appendCaption(chunk)
                     }
                 }
             }
@@ -149,6 +146,14 @@ class GeminiLiveClient(
         }
     }
 
+    private fun appendCaption(chunk: String) {
+        if (captionBuffer.length > 260) {
+            captionBuffer.delete(0, captionBuffer.length - 180)
+        }
+        captionBuffer.append(chunk)
+        onCaptionUpdate(captionBuffer.toString().trim())
+    }
+
     private fun startAudio() {
         val inBuf = maxOf(
             AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2,
@@ -156,22 +161,12 @@ class GeminiLiveClient(
         )
         try {
             audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.UNPROCESSED,
+                MediaRecorder.AudioSource.MIC,
                 16000,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
                 inBuf
             )
-            if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-                audioRecord?.release()
-                audioRecord = AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    16000,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    inBuf
-                )
-            }
             audioRecord?.startRecording()
             isStreaming = true
             onStatusChange("Live ($targetLanguage)")
@@ -196,12 +191,10 @@ class GeminiLiveClient(
                         val msg = JSONObject().put(
                             "realtimeInput",
                             JSONObject().put(
-                                "mediaChunks",
-                                JSONArray().put(
-                                    JSONObject()
-                                        .put("mimeType", "audio/pcm;rate=16000")
-                                        .put("data", b64)
-                                )
+                                "audio",
+                                JSONObject()
+                                    .put("mimeType", "audio/pcm;rate=16000")
+                                    .put("data", b64)
                             )
                         )
                         webSocket?.send(msg.toString())
