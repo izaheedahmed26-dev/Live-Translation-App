@@ -255,7 +255,6 @@ class GeminiLiveClient(
                 }
             }.apply { start() }
         } catch (_: Exception) { onError("Audio capture error"); stop() }
-    }
 
     fun stop() {
         isStreaming = false; isSetupDone = false; audioOutQueue.clear()
