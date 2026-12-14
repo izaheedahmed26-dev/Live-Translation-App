@@ -238,6 +238,7 @@ class GeminiLiveClient(
             .setBufferSizeInBytes(outBuf)
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
+
         audioTrack?.setVolume(1.0f)
         audioTrack?.play()
 
@@ -277,22 +278,12 @@ class GeminiLiveClient(
                     .build()
             } else {
                 audioRecord = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    MediaRecorder.AudioSource.MIC,
                     16000,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     inBuf
                 )
-                if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-                    audioRecord?.release()
-                    audioRecord = AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
-                        16000,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        inBuf
-                    )
-                }
                 val sid = audioRecord?.audioSessionId ?: 0
                 if (sid != 0) {
                     if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(sid)?.apply { enabled = true }
