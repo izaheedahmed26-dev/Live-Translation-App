@@ -5,12 +5,14 @@ import android.media.*
 import android.media.audiofx.*
 import android.media.projection.MediaProjection
 import android.os.Build
+import android.os.Bundle
+import android.speech.tts.TextToSpeech
 import android.util.Base64
 import okhttp3.*
 import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.LinkedBlockingQueue
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 class GeminiLiveClient(
@@ -31,24 +33,37 @@ class GeminiLiveClient(
 
     private var webSocket: WebSocket? = null
     private var audioRecord: AudioRecord? = null
-    private var audioTrack: AudioTrack? = null
     private var aec: AcousticEchoCanceler? = null
     private var ns: NoiseSuppressor? = null
     private var agc: AutomaticGainControl? = null
+    private var tts: TextToSpeech? = null
+    @Volatile private var isTtsReady = false
 
     @Volatile private var isStreaming = false
     @Volatile private var isSetupDone = false
     private var captureThread: Thread? = null
-    private var playbackThread: Thread? = null
-    private val audioOutQueue = LinkedBlockingQueue<ByteArray>()
     private val captionBuffer = StringBuilder()
+    private val sentenceBuffer = StringBuilder()
 
     fun start() {
         if (isStreaming) return
         isSetupDone = false
         captionBuffer.clear()
-        audioOutQueue.clear()
+        sentenceBuffer.clear()
         onStatusChange("Connecting...")
+
+        tts = TextToSpeech(context.applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                val loc = if (targetLanguage.equals("Tamil", ignoreCase = true)) {
+                    Locale("ta", "IN")
+                } else {
+                    Locale("hi", "IN")
+                }
+                tts?.language = loc
+                tts?.setSpeechRate(1.05f)
+                isTtsReady = true
+            }
+        }
 
         val rawModel = modelId.trim()
         val cleanModel = when {
@@ -92,7 +107,7 @@ class GeminiLiveClient(
                                 JSONArray().put(
                                     JSONObject().put(
                                         "text",
-                                        "You are a fast simultaneous voice interpreter for an online course. Immediately translate incoming English speech into short, natural, spoken $targetLanguage. Speak ONLY in $targetLanguage."
+                                        "You are a fast simultaneous interpreter for an online course. Immediately translate incoming English speech into short, natural, spoken $targetLanguage. Output ONLY in $targetLanguage."
                                     )
                                 )
                             )
@@ -115,12 +130,20 @@ class GeminiLiveClient(
         })
     }
 
+    private fun speakText(rawText: String) {
+        val clean = rawText.trim()
+        if (clean.isEmpty() || !isTtsReady) return
+        val params = Bundle()
+        params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+        tts?.speak(clean, TextToSpeech.QUEUE_ADD, params, "utt_${System.currentTimeMillis()}")
+        onStatusChange("Live ($targetLanguage • Speaking)")
+    }
+
     private fun handleMessage(text: String) {
         try {
             val root = JSONObject(text)
             if (root.has("setupComplete")) {
                 isSetupDone = true
-                initAudioPlayback()
                 startAudioCapture()
                 return
             }
@@ -132,6 +155,13 @@ class GeminiLiveClient(
 
             val outTrans = sc.optJSONObject("outputTranscription")?.optString("text") ?: ""
             if (outTrans.isNotEmpty()) {
+                sentenceBuffer.append(outTrans)
+                val fullSentence = sentenceBuffer.toString()
+                if (fullSentence.contains("।") || fullSentence.contains(".") || fullSentence.contains("?") || fullSentence.length >= 45) {
+                    speakText(fullSentence)
+                    sentenceBuffer.clear()
+                }
+
                 val displayText = if (targetLanguage.equals("Hindi", ignoreCase = true)) {
                     devanagariToRoman(outTrans)
                 } else {
@@ -144,23 +174,11 @@ class GeminiLiveClient(
                 onCaptionUpdate(captionBuffer.toString().trim())
             }
 
-            val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
-            if (parts != null) {
-                for (i in 0 until parts.length()) {
-                    val inlineData = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                    val mime = inlineData.optString("mimeType")
-                    val b64 = inlineData.optString("data")
-                    if (mime.contains("audio") && b64.isNotEmpty()) {
-                        val pcm = Base64.decode(b64, Base64.DEFAULT)
-                        if (pcm.isNotEmpty()) {
-                            audioOutQueue.offer(pcm)
-                            onStatusChange("Live ($targetLanguage • Speaking)")
-                        }
-                    }
-                }
-            }
-
             if (sc.optBoolean("turnComplete", false)) {
+                if (sentenceBuffer.isNotEmpty()) {
+                    speakText(sentenceBuffer.toString())
+                    sentenceBuffer.clear()
+                }
                 captionBuffer.append(" ")
                 onStatusChange("Live ($targetLanguage • Listening)")
             }
@@ -214,44 +232,6 @@ class GeminiLiveClient(
             i++
         }
         return sb.toString()
-    }
-
-    private fun initAudioPlayback() {
-        val outBuf = maxOf(
-            AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 4,
-            9600
-        )
-        audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(24000)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(outBuf)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        audioTrack?.setVolume(1.0f)
-        audioTrack?.play()
-
-        playbackThread = Thread {
-            while (isStreaming) {
-                try {
-                    val chunk = audioOutQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
-                    audioTrack?.write(chunk, 0, chunk.size)
-                } catch (_: InterruptedException) {
-                    break
-                } catch (_: Exception) {}
-            }
-        }.apply { start() }
     }
 
     private fun startAudioCapture() {
@@ -332,24 +312,23 @@ class GeminiLiveClient(
     fun stop() {
         isStreaming = false
         isSetupDone = false
-        audioOutQueue.clear()
+        sentenceBuffer.clear()
         try {
             captureThread?.interrupt()
-            playbackThread?.interrupt()
+            tts?.stop()
+            tts?.shutdown()
             aec?.release()
             ns?.release()
             agc?.release()
             audioRecord?.stop()
             audioRecord?.release()
-            audioTrack?.stop()
-            audioTrack?.release()
             webSocket?.close(1000, "Stop")
         } catch (_: Exception) {}
+        tts = null
         aec = null
         ns = null
         agc = null
         audioRecord = null
-        audioTrack = null
         webSocket = null
     }
 }
