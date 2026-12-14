@@ -60,14 +60,15 @@ class GeminiLiveClient(
                 val vadConfig = JSONObject().put("activityHandling", "NO_INTERRUPTION").put(
                     "automaticActivityDetection",
                     JSONObject().put("disabled", false).put("startOfSpeechSensitivity", "START_SENSITIVITY_HIGH")
-                        .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH").put("prefixPaddingMs", 50).put("silenceDurationMs", 240)
+                        .put("endOfSpeechSensitivity", "END_SENSITIVITY_HIGH").put("prefixPaddingMs", 50).put("silenceDurationMs", 220)
                 )
                 val setup = JSONObject().put("setup", JSONObject().put("model", cleanModel)
-                    .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO")).put("temperature", 0.2))
+                    .put("generationConfig", JSONObject().put("responseModalities", JSONArray().put("AUDIO"))
+                        .put("temperature", 0.1).put("thinkingConfig", JSONObject().put("thinkingBudget", 0)))
                     .put("realtimeInputConfig", vadConfig)
                     .put("outputAudioTranscription", JSONObject())
                     .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text",
-                        "You are a fast simultaneous voice interpreter for an online course. Immediately translate incoming English speech into short, natural, spoken $targetLanguage. Speak ONLY in $targetLanguage."
+                        "You are a fast simultaneous interpreter for an online course. Translate every English phrase immediately into smooth, natural, concise $targetLanguage as soon as you hear it. Never pause mid-sentence, never repeat yourself, and speak ONLY in $targetLanguage."
                     ))))
                 )
                 ws.send(setup.toString())
@@ -76,10 +77,11 @@ class GeminiLiveClient(
             override fun onMessage(ws: WebSocket, bytes: ByteString) = handleMessage(bytes.utf8())
             override fun onClosing(ws: WebSocket, code: Int, reason: String) = onError("Closing($code): ${reason.take(24)}")
             override fun onFailure(ws: WebSocket, t: Throwable, res: Response?) { onError("Net: ${t.message?.take(25) ?: "Fail"}"); stop() }
-            override fun onClosed(ws: WebSocket, code: Int, reason: String) = onError("Closed($code): ${reason.take(24)}"); stop() }
+            override fun onClosed(ws: WebSocket, code: Int, reason: String) { onError("Closed($code): ${reason.take(24)}"); stop() }
         })
     }
-        private fun handleMessage(text: String) {
+
+    private fun handleMessage(text: String) {
         try {
             val root = JSONObject(text)
             if (root.has("setupComplete")) {
@@ -87,108 +89,43 @@ class GeminiLiveClient(
             }
             root.optJSONObject("error")?.let { onError("API: ${it.optString("message").take(26)}"); return }
             val sc = root.optJSONObject("serverContent") ?: return
-
             val outTrans = sc.optJSONObject("outputTranscription")?.optString("text") ?: ""
             if (outTrans.isNotEmpty()) {
-                val displayText = if (targetLanguage.equals("Hindi", ignoreCase = true)) devanagariToRoman(outTrans) else outTrans
                 if (captionBuffer.length > 260) captionBuffer.delete(0, captionBuffer.length - 180)
-                captionBuffer.append(displayText)
-                onCaptionUpdate(captionBuffer.toString().trim())
+                captionBuffer.append(outTrans)
+                val disp = if (targetLanguage.equals("Hindi", true)) captionBuffer.toString().replace("क","k").replace("ख","kh").replace("ग","g").replace("घ","gh").replace("च","ch").replace("छ","chh").replace("ज","j").replace("झ","jh").replace("ट","t").replace("ठ","th").replace("ड","d").replace("ढ","dh").replace("ण","n").replace("त","t").replace("थ","th").replace("द","d").replace("ध","dh").replace("न","n").replace("प","p").replace("फ","ph").replace("ब","b").replace("भ","bh").replace("म","m").replace("य","y").replace("र","r").replace("ल","l").replace("व","v").replace("श","sh").replace("ष","sh").replace("स","s").replace("ह","h").replace("ा","aa").replace("ि","i").replace("ी","ee").replace("ु","u").replace("ू","oo").replace("े","e").replace("ै","ai").replace("ो","o").replace("ौ","au").replace("ं","n").replace("्","") else captionBuffer.toString(); onCaptionUpdate(disp.trim())
             }
-
             val parts = sc.optJSONObject("modelTurn")?.optJSONArray("parts")
             if (parts != null) {
                 for (i in 0 until parts.length()) {
                     val inlineData = parts.optJSONObject(i)?.optJSONObject("inlineData") ?: continue
-                    val mime = inlineData.optString("mimeType")
-                    val b64 = inlineData.optString("data")
-                    if (mime.contains("audio") && b64.isNotEmpty()) {
-                        val pcm = Base64.decode(b64, Base64.DEFAULT)
-                        if (pcm.isNotEmpty()) {
-                            audioOutQueue.offer(pcm)
-                            onStatusChange("Live ($targetLanguage • Speaking)")
-                        }
+                    if (inlineData.optString("mimeType").startsWith("audio/pcm")) {
+                        val b64 = inlineData.optString("data")
+                        if (b64.isNotEmpty()) audioOutQueue.offer(Base64.decode(b64, Base64.DEFAULT))
                     }
                 }
             }
-
             if (sc.optBoolean("turnComplete", false)) {
                 captionBuffer.append(" ")
-                onStatusChange("Live ($targetLanguage • Listening)")
+                onStatusChange("Live ($targetLanguage • ${if (mediaProjection != null) "Internal" else "BT-Split"})")
             }
         } catch (_: Exception) {}
     }
 
-    private fun devanagariToRoman(input: String): String {
-        val sb = StringBuilder()
-        var i = 0
-        while (i < input.length) {
-            val c = input[i]
-            val next = if (i + 1 < input.length) input[i + 1] else '\u0000'
-            val cons = when (c) {
-                'क' -> "k"; 'ख' -> "kh"; 'ग' -> "g"; 'घ' -> "gh"; 'ङ' -> "ng"
-                'च' -> "ch"; 'छ' -> "chh"; 'ज' -> "j"; 'झ' -> "jh"; 'ञ' -> "ny"
-                'ट' -> "t"; 'ठ' -> "th"; 'ड' -> "d"; 'ढ' -> "dh"; 'ण' -> "n"
-                'त' -> "t"; 'थ' -> "th"; 'द' -> "d"; 'ध' -> "dh"; 'न' -> "n"
-                'प' -> "p"; 'फ' -> "ph"; 'ब' -> "b"; 'भ' -> "bh"; 'म' -> "m"
-                'य' -> "y"; 'र' -> "r"; 'ल' -> "l"; 'व' -> "v"; 'श' -> "sh"
-                'ष' -> "sh"; 'स' -> "s"; 'ह' -> "h"; 'ड़' -> "r"; 'ढ़' -> "rh"
-                else -> null
-            }
-            if (cons != null) {
-                sb.append(cons)
-                when (next) {
-                    '्' -> { i += 2; continue }
-                    'ा' -> { sb.append("aa"); i += 2; continue }
-                    'ि' -> { sb.append("i"); i += 2; continue }
-                    'ी' -> { sb.append("ee"); i += 2; continue }
-                    'ु' -> { sb.append("u"); i += 2; continue }
-                    'ू' -> { sb.append("oo"); i += 2; continue }
-                    'े' -> { sb.append("e"); i += 2; continue }
-                    'ै' -> { sb.append("ai"); i += 2; continue }
-                    'ो' -> { sb.append("o"); i += 2; continue }
-                    'ौ' -> { sb.append("au"); i += 2; continue }
-                    'ृ' -> { sb.append("ri"); i += 2; continue }
-                    else -> {
-                        if (next != ' ' && next != '\u0000' && next != '।' && next != ',') sb.append("a")
-                        i++; continue
-                    }
-                }
-            }
-            val indep = when (c) {
-                'अ' -> "a"; 'आ' -> "aa"; 'इ' -> "i"; 'ई' -> "ee"; 'उ' -> "u"; 'ऊ' -> "oo"
-                'ए' -> "e"; 'ऐ' -> "ai"; 'ओ' -> "o"; 'औ' -> "au"
-                'ं', 'ँ' -> "n"; 'ः' -> "h"; '।' -> "."
-                else -> c.toString()
-            }
-            sb.append(indep)
-            i++
-        }
-        return sb.toString()
-    }
-
     private fun initAudioPlayback() {
-        val outBuf = maxOf(AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 4, 9600)
+        val outBuf = maxOf(AudioTrack.getMinBufferSize(24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) * 2, 4800)
+        val usage = if (forcePhoneSpeakerOutput) AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE else AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
         audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(24000)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
-            )
-            .setBufferSizeInBytes(outBuf)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-        audioTrack?.setVolume(1.0f)
-        audioTrack?.play()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(usage).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(24000).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setBufferSizeInBytes(outBuf).setTransferMode(AudioTrack.MODE_STREAM).build()
 
+        if (forcePhoneSpeakerOutput && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                ?.let { audioTrack?.setPreferredDevice(it) }
+        }
+        audioTrack?.play()
         playbackThread = Thread {
             while (isStreaming) {
                 try {
@@ -204,20 +141,10 @@ class GeminiLiveClient(
         try {
             if (mediaProjection != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val cfg = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
-                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
-                    .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
-                    .build()
+                    .addMatchingUsage(AudioAttributes.USAGE_MEDIA).addMatchingUsage(AudioAttributes.USAGE_UNKNOWN).build()
                 audioRecord = AudioRecord.Builder()
-                    .setAudioFormat(
-                        AudioFormat.Builder()
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setSampleRate(16000)
-                            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                            .build()
-                    )
-                    .setBufferSizeInBytes(inBuf)
-                    .setAudioPlaybackCaptureConfig(cfg)
-                    .build()
+                    .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
+                    .setBufferSizeInBytes(inBuf).setAudioPlaybackCaptureConfig(cfg).build()
             } else {
                 audioRecord = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, inBuf)
                 if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
@@ -233,7 +160,7 @@ class GeminiLiveClient(
             }
             audioRecord?.startRecording()
             isStreaming = true
-            onStatusChange("Live ($targetLanguage • Listening)")
+            onStatusChange("Live ($targetLanguage • ${if (mediaProjection != null) "Internal" else "BT-Split"})")
 
             captureThread = Thread {
                 val buf = ByteArray(1280)
@@ -255,6 +182,7 @@ class GeminiLiveClient(
                 }
             }.apply { start() }
         } catch (_: Exception) { onError("Audio capture error"); stop() }
+    }
 
     fun stop() {
         isStreaming = false; isSetupDone = false; audioOutQueue.clear()
